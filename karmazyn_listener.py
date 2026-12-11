@@ -70,6 +70,44 @@ def _unesc(val: str) -> str:
     return "".join(out)
 
 
+# Podpis odpowiedzi kluczem węzła (Ed25519, karmazyn_identity z DBase). Płyta
+# odrzuca odpowiedź bez ważnego podpisu zaufanego węzła: bez tego każdy klient
+# świata szyny mógł wpisać status "gotowe" i dowolną odpowiedź.
+ANSWER_DOMAIN = b"karmazyn-agent-answer-v1\0"
+
+
+def answer_message(world: str, bubble: str, question: str, status: str, answer: str) -> bytes:
+    """Treść podpisu: domena, potem pola z długością (u32 BE) w UTF-8.
+
+    Pola są w postaci, którą płyta odczyta: pytanie i odpowiedź po `_unesc`
+    tego, co leży w Karmin_DB. Nazwa bąbla i pytanie w podpisie wiążą
+    odpowiedź z tym jednym zapytaniem.
+    """
+    out = bytearray(ANSWER_DOMAIN)
+    for field in (world, bubble, question, status, answer):
+        b = field.encode("utf-8")
+        out += len(b).to_bytes(4, "big") + b
+    return bytes(out)
+
+
+def _identity():
+    from karmazyn_identity import load_or_create_identity
+    return load_or_create_identity()
+
+
+def write_signed(client, ident, bname: str, question: str, status: str, text: str) -> None:
+    """Zapisuje odpowiedź, klucz i podpis, a status na końcu (płyta czyta
+    odpowiedź dopiero przy statusie końcowym)."""
+    bn = _esc(bname)
+    stored = _esc(text)
+    seen = _unesc(stored)  # dokładnie to, co płyta odczyta
+    sig = ident.sign(answer_message(KM_WORLD, bname, question, status, seen))
+    q(client, f'ZAKTUALIZUJ "odpowiedź" = "{stored}" W "{bn}"')
+    q(client, f'ZAKTUALIZUJ "klucz" = "{ident.pk.hex()}" W "{bn}"')
+    q(client, f'ZAKTUALIZUJ "podpis" = "{sig.hex()}" W "{bn}"')
+    q(client, f'ZAKTUALIZUJ "status" = "{_esc(status)}" W "{bn}"')
+
+
 def q(client, kql: str) -> dict:
     """Kwerenda w świecie szyny; WYBIERZ ŚWIAT w każdej (przeżywa ponowne połączenie)."""
     # Serwer rozpoznaje WYBIERZ ŚWIAT tylko jako osobne zapytanie, nie linię skryptu.
@@ -103,21 +141,19 @@ def ask_llm(llm, tekst: str) -> str:
         raise RuntimeError(f"LLM error: {e}") from e
 
 
-def process_request(client, llm, bname: str, tekst: str) -> None:
-    """Przetworz jedno zapytanie i zapisz odpowiedź do Karmin_DB."""
+def process_request(client, llm, bname: str, tekst: str, ident) -> None:
+    """Przetworz jedno zapytanie i zapisz podpisaną odpowiedź do Karmin_DB."""
     bn = _esc(bname)
     # oznacz jako "przetwarza" żeby inne instancje go nie wzięły
     q(client, f'ZAKTUALIZUJ "status" = "przetwarza" W "{bn}"')
 
     try:
         odpowiedź = ask_llm(llm, tekst)
-        q(client, f'ZAKTUALIZUJ "odpowiedź" = "{_esc(odpowiedź)}" W "{bn}"')
-        q(client, f'ZAKTUALIZUJ "status" = "gotowe" W "{bn}"')
-        print(f"[listener] ✓ {bname[:24]}… → {len(odpowiedź)} znaków", flush=True)
+        write_signed(client, ident, bname, tekst, "gotowe", odpowiedź)
+        print(f"[listener] ✓ {bname[:24]}… → {len(odpowiedź)} znaków (podpisane)", flush=True)
     except Exception as e:
         err = str(e)[:500]
-        q(client, f'ZAKTUALIZUJ "odpowiedź" = "{_esc(err)}" W "{bn}"')
-        q(client, f'ZAKTUALIZUJ "status" = "błąd" W "{bn}"')
+        write_signed(client, ident, bname, tekst, "błąd", err)
         print(f"[listener] ✗ {bname[:24]}… błąd: {err[:80]}", flush=True)
 
 
@@ -153,6 +189,9 @@ def run(host: str, port: int) -> None:
     client = CynoberClient(host=host, port=port).connect()
     print(f"[listener] połączono (świat {KM_WORLD}). Nasłuchuję zapytań z KarmazynOs…", flush=True)
 
+    ident = _identity()
+    print(f"[listener] podpis odpowiedzi: {ident.fingerprint} (node {ident.node_id})", flush=True)
+
     llm = build_llm()
     if llm is not None:
         print(f"[listener] LLM: {getattr(llm, 'model', '?')}", flush=True)
@@ -163,7 +202,7 @@ def run(host: str, port: int) -> None:
             for bname, tekst in pending:
                 print(f"[listener] zapytanie: {bname[:24]}… \"{tekst[:60]}\"", flush=True)
                 try:
-                    process_request(client, llm, bname, tekst)
+                    process_request(client, llm, bname, tekst, ident)
                 except Exception as e:
                     print(f"[listener] wyjątek przy {bname}: {e}", flush=True)
             time.sleep(POLL_SEC)
